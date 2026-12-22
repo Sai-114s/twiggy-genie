@@ -1,8 +1,13 @@
-from fastapi import HTTPException
+from backend.inspect_data import dishes
+from fastapi import HTTPException, status
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 import uuid
 from copy import deepcopy
+from fastapi import Depends
+from sqlalchemy.orm import Session
+from .database import get_db
+from .models import Restaurant,Dish
 class CartItem(BaseModel):
     restaurant_id:int
     item_id:int
@@ -19,64 +24,45 @@ def home():
 @app.get("/health")
 def health():
     return {"status":"healthy"}
-restaurants = [
-    {
-        "id": 1,
-        "name": "Spice House",
-        "cuisine": "Indian",
-        "rating": 4.5,
-        "menu": [
-            {"id": 101, "name": "Chicken Biryani", "price": 250},
-            {"id": 102, "name": "Paneer Biryani", "price": 220}
-        ]
-    },
-    {
-        "id": 2,
-        "name": "Pizza Corner",
-        "cuisine": "Italian",
-        "rating": 4.2,
-        "menu": [
-            {"id": 201, "name": "Margherita Pizza", "price": 200},
-            {"id": 202, "name": "Farmhouse Pizza", "price": 300}
-        ]
-    },
-    {
-        "id": 3,
-        "name": "Dragon Kitchen",
-        "cuisine": "Chinese",
-        "rating": 4.7,
-        "menu": [
-            {"id": 301, "name": "Veg Noodles", "price": 180},
-            {"id": 302, "name": "Fried Rice", "price": 220}
-        ]
-    }
-]
 @app.get("/restaurants")
-def get_restaurants():
-    return restaurants
-
+def get_restaurants(db: Session = Depends(get_db)):
+    return db.query(Restaurant).all()
 @app.get("/restaurants/{restaurant_id}")
-def get_restaurants(restaurant_id:int):
-    for restaurant in restaurants:
-        if restaurant["id"]==restaurant_id:
-            return restaurant
-    return {"error":"Restaurant not found"}
+def get_restaurant(restaurant_id: str, db: Session = Depends(get_db)):
+    restaurant = db.query(Restaurant).filter(
+        Restaurant.id == restaurant_id
+    ).first()
+
+    if restaurant is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Restaurant not found"
+        )
+
+    return restaurant
 @app.get("/restaurants/cuisine/{cuisine}")
-def get_restaurants(cuisine: str):
-    list_out = []
-    for restaurant in restaurants:
-        if restaurant["cuisine"] == cuisine:
-            list_out.append(restaurant)
+def get_restaurants(cuisine: str, db: Session = Depends(get_db)):
 
-    return list_out
+    restaurants = db.query(Restaurant).filter(
+        Restaurant.cuisine == cuisine
+    ).all()
+
+    return restaurants
 @app.get("/restaurants/{restaurant_id}/menu")
-def get_menu(restaurant_id: int):
+def get_menu(restaurant_id: str, db: Session = Depends(get_db)):
 
-    for restaurant in restaurants:
+    restaurant = db.query(Restaurant).filter(
+        Restaurant.id == restaurant_id
+    ).first()
 
-        if restaurant["id"]==restaurant_id:
-            return restaurant["menu"]
-    return []
+    if restaurant is None:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+
+    dishes = db.query(Dish).filter(
+        Dish.restaurant_id == restaurant_id
+    ).all()
+
+    return dishes
 @app.post("/cart")
 def add_to_cart(item: CartItem):
 
@@ -183,3 +169,52 @@ def preview_order():
         "total": total,
         "message": "Please confirm your order."
     }
+@app.get("/restaurants/city/{city}")
+def get_restaurants_by_city(city:str,db:Session=Depends(get_db)):
+    restaurant=db.query(Restaurant).filter(
+        Restaurant.city.ilike(city)
+    ).all()
+    if not restaurant:
+        raise HTTPException(
+            status_code=404,
+            detail="city not found"
+        )
+    return restaurant
+@app.get("/restaurants/search/{name}")
+def search_function(name:str,db:Session=Depends(get_db)):
+    restaurants=db.query(Restaurant).filter(
+        Restaurant.name.ilike(f"%{name}%")
+    ).all()
+    if not restaurants:
+        raise HTTPException(
+            status_code=404,
+            detail="no restaurant found matching your criteria"
+        )
+    return restaurants
+@app.get("/dishes/type/{veg_type}")
+def get_dishes_by_type(veg_type: str, db: Session = Depends(get_db)):
+    dishes = db.query(Dish).filter(
+        Dish.veg_type.ilike(veg_type)
+    ).all()
+
+    if not dishes:
+        raise HTTPException(
+            status_code=404,
+            detail="Dish type not found"
+        )
+
+    return dishes
+@app.get("/dishes/search/{name}")
+def search_dishes(name: str, db: Session = Depends(get_db)):
+    dishes = db.query(Dish).filter(
+        Dish.name.ilike(f"%{name}%")
+    ).all()
+
+    if not dishes:
+        raise HTTPException(
+            status_code=404,
+            detail="No dishes found matching your criteria"
+        )
+
+    return dishes
+    
