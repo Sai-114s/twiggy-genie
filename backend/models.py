@@ -1,8 +1,9 @@
 from datetime import datetime
 from sqlalchemy import (
     Column, String, Text, Float, Boolean,
-    Integer, ForeignKey, JSON,DateTime, null
+    Integer, ForeignKey, JSON, DateTime
 )
+from sqlalchemy.orm import relationship
 
 from .database import Base
 
@@ -39,12 +40,19 @@ class Dish(Base):
     price = Column(Integer)
     prep_minutes = Column(Integer)
     rating = Column(Float)
-class UserModel(Base):
+class User(Base):
     __tablename__="users"
     id=Column(String, primary_key=True)
     email= Column(String, unique=True, index=True)
     hashed_password=Column(String)
     created_at= Column(DateTime, default=datetime.utcnow)
+    full_name = Column(String, nullable=True)
+    phone = Column(String, nullable=True)
+    city = Column(String, nullable=True)
+    delivery_address = Column(Text, nullable=True)
+    dietary_preference = Column(String, nullable=True)
+    allergens = Column(JSON, default=list)
+    default_budget = Column(Integer, nullable=True)
 class Cart(Base):
     __tablename__ = "carts"
     id =Column(String, primary_key=True)
@@ -56,3 +64,30 @@ class CartItem(Base):
     cart_id=Column(String,ForeignKey("carts.id"),nullable=False)
     dish_id	=Column(String,ForeignKey("dishes.id"),nullable=False)
     quantity=Column(Integer, default=1,nullable=False)
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(String, primary_key=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    restaurant_id = Column(String, ForeignKey("restaurants.id"), nullable=False)
+    total_amount = Column(Integer, nullable=False)
+    delivery_address = Column(Text, nullable=True)
+    status = Column(String, nullable=False, default="PENDING_CONFIRMATION")
+    confirmation_id = Column(String, unique=True, index=True, nullable=True)
+    confirmation_expires_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    id = Column(String, primary_key=True)
+    order_id = Column(String, ForeignKey("orders.id"), nullable=False, index=True)
+    dish_id = Column(String, ForeignKey("dishes.id"), nullable=False)
+    dish_name = Column(String, nullable=False)
+    quantity = Column(Integer, nullable=False)
+    unit_price = Column(Integer, nullable=False)
+    subtotal = Column(Integer, nullable=False)
+
+    order = relationship("Order", back_populates="items")
