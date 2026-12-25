@@ -1,9 +1,12 @@
+from contextlib import asynccontextmanager
 import math
 import os
+import secrets
 from datetime import datetime, timedelta
 from typing import Optional
 from fastapi import HTTPException, status
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import uuid
 from fastapi import Depends
@@ -14,11 +17,26 @@ from .models import Restaurant, Dish, User, Cart, CartItem as CartItemModel, Ord
 from .schemas import UserCreate, UserLogin, CartItemCreate, UserProfileUpdate, OrderPlaceRequest, EvalTokenRequest
 from .security import hash_password, verify_password, create_access_token, verify_access_token
 from .order_simulator import advance_order_status, cancel_order
+from mcp_server.server import mcp as mcp_server
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 class UpdateQuantity(BaseModel):
-    quantity:int=Field(gt=0)
+    quantity: int = Field(gt=0, le=50)
 
-app=FastAPI()
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async with mcp_server.session_manager.run():
+        yield
+
+app = FastAPI(lifespan=lifespan)
+cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Mcp-Session-Id"],
+)
 oauth2_scheme = HTTPBearer()
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(oauth2_scheme),
@@ -63,7 +81,9 @@ def get_profile(current_user: User = Depends(get_current_user)):
         "delivery_address": current_user.delivery_address,
         "dietary_preference": current_user.dietary_preference,
         "allergens": current_user.allergens or [],
-        "default_budget": current_user.default_budget
+        "default_budget": current_user.default_budget,
+        "lat": current_user.lat,
+        "lng": current_user.lng
     }
 
 @app.put("/profile")
@@ -90,7 +110,9 @@ def update_profile(
             "delivery_address": current_user.delivery_address,
             "dietary_preference": current_user.dietary_preference,
             "allergens": current_user.allergens or [],
-            "default_budget": current_user.default_budget
+            "default_budget": current_user.default_budget,
+            "lat": current_user.lat,
+            "lng": current_user.lng
         }
     }
 ORDER_CONFIRMATION_EXPIRE_MINUTES = int(os.getenv("ORDER_CONFIRMATION_EXPIRE_MINUTES", "5"))
@@ -210,7 +232,12 @@ def get_restaurants(cuisine: str, db: Session = Depends(get_db)):
 
     return restaurants
 @app.get("/restaurants/{restaurant_id}/menu")
-def get_menu(restaurant_id: str, db: Session = Depends(get_db)):
+def get_menu(
+    restaurant_id: str,
+    jain_friendly: Optional[bool] = None,
+    max_spice_level: Optional[int] = None,
+    db: Session = Depends(get_db)
+):
 
     restaurant = db.query(Restaurant).filter(
         Restaurant.id == restaurant_id
@@ -219,11 +246,15 @@ def get_menu(restaurant_id: str, db: Session = Depends(get_db)):
     if restaurant is None:
         raise HTTPException(status_code=404, detail="Restaurant not found")
 
-    dishes = db.query(Dish).filter(
+    query = db.query(Dish).filter(
         Dish.restaurant_id == restaurant_id
-    ).all()
+    )
+    if jain_friendly is not None:
+        query = query.filter(Dish.jain_friendly == jain_friendly)
+    if max_spice_level is not None:
+        query = query.filter(Dish.spice_level <= max_spice_level)
 
-    return dishes
+    return query.all()
 def validate_dish_for_user(dish: Dish, restaurant: Restaurant, user: User) -> None:
     """Validate restaurant availability, user allergens, and dietary preference."""
     if not restaurant or not restaurant.is_open:
@@ -283,6 +314,17 @@ def add_to_cart(
     validate_dish_for_user(dish, restaurant, current_user)
 
     user_cart = get_or_create_cart(current_user.id, db)
+
+    existing_cart_items = db.query(CartItemModel).filter(
+        CartItemModel.cart_id == user_cart.id
+    ).all()
+    if existing_cart_items:
+        first_dish = db.query(Dish).filter(Dish.id == existing_cart_items[0].dish_id).first()
+        if first_dish and first_dish.restaurant_id != dish.restaurant_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Cart already contains items from another restaurant. Clear your cart or order from the same restaurant."
+            )
 
     existing_item = db.query(CartItemModel).filter(
         CartItemModel.cart_id == user_cart.id,
@@ -460,7 +502,7 @@ def preview_order(
     total_amount = 0
     preview_items = []
     order_id = str(uuid.uuid4())
-    confirmation_id = str(uuid.uuid4())[:8].upper()
+    confirmation_id = secrets.token_urlsafe(12)
     expires_at = datetime.utcnow() + timedelta(minutes=ORDER_CONFIRMATION_EXPIRE_MINUTES)
 
     order = Order(
@@ -508,12 +550,20 @@ def preview_order(
     order.total_amount = total_amount
     db.commit()
 
+    dish_prep = max((dishes_by_id[ci.dish_id].prep_minutes or 20) for ci in cart_items)
+    if current_user.lat is not None and current_user.lng is not None and restaurant.lat is not None and restaurant.lng is not None:
+        dist_km = haversine_km(current_user.lat, current_user.lng, restaurant.lat, restaurant.lng)
+        travel_mins = max(5, round((dist_km / 25.0) * 60))
+    else:
+        travel_mins = 15
+
     return {
         "confirmation_id": confirmation_id,
         "expires_at": expires_at.isoformat(),
         "restaurant_id": restaurant.id,
         "restaurant_name": restaurant.name,
         "delivery_address": current_user.delivery_address,
+        "estimated_delivery_minutes": dish_prep + travel_mins,
         "items": preview_items,
         "total_amount": total_amount,
         "requires_extra_confirmation": requires_extra_confirmation,
@@ -574,11 +624,19 @@ def place_order(
             detail="Cart has changed since preview. Please preview your order again."
         )
 
+    current_total = 0
     for oi in order.items:
         dish = db.query(Dish).filter(Dish.id == oi.dish_id).first()
         if not dish:
             raise HTTPException(status_code=404, detail=f"Dish {oi.dish_id} not found")
         validate_dish_for_user(dish, restaurant, current_user)
+        current_total += dish.price * oi.quantity
+
+    if current_total != order.total_amount:
+        raise HTTPException(
+            status_code=400,
+            detail="Dish prices have changed since preview. Please preview your order again."
+        )
 
     order.status = "PLACED"
     order.updated_at = datetime.utcnow()
@@ -816,6 +874,7 @@ def create_eval_token(
         email=f"eval_{user_id[:8]}@twiggy.local",
         hashed_password=hash_password(str(uuid.uuid4())),
         city=payload.city,
+        delivery_address=f"Eval Delivery Address, {payload.city}" if payload.city else "Eval Delivery Address",
         dietary_preference=payload.diet,
         allergens=payload.allergens or [],
         default_budget=payload.budget,
@@ -826,6 +885,7 @@ def create_eval_token(
 
     token = create_access_token({"sub": new_user.id})
     return {
+        "token": token,
         "access_token": token,
         "token_type": "bearer",
         "user_id": new_user.id
@@ -846,3 +906,5 @@ def get_or_create_cart(user_id: str, db: Session):
         db.refresh(user_cart)
 
     return user_cart
+
+app.mount("/", mcp_server.streamable_http_app())

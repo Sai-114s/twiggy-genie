@@ -10,7 +10,7 @@ class UserLogin(BaseModel):
     password: str = Field(min_length=8)
 class CartItemCreate(BaseModel):
     dish_id: str
-    quantity: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=50)
 
 class UserProfileUpdate(BaseModel):
     full_name: Optional[str] = None
@@ -20,6 +20,8 @@ class UserProfileUpdate(BaseModel):
     dietary_preference: Optional[Literal["veg", "nonveg", "jain", "eggetarian"]] = None
     allergens: Optional[list[str]] = None
     default_budget: Optional[int] = Field(default=None, gt=0)
+    lat: Optional[float] = None
+    lng: Optional[float] = None
 
 class OrderPlaceRequest(BaseModel):
     confirmation_id: str

@@ -53,6 +53,8 @@ class User(Base):
     dietary_preference = Column(String, nullable=True)
     allergens = Column(JSON, default=list)
     default_budget = Column(Integer, nullable=True)
+    lat = Column(Float, nullable=True)
+    lng = Column(Float, nullable=True)
 class Cart(Base):
     __tablename__ = "carts"
     id =Column(String, primary_key=True)
