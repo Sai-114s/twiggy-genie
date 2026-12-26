@@ -75,6 +75,7 @@ export function App() {
   const [speechLang, setSpeechLang] = useState<"en-IN" | "hi-IN">("en-IN");
   const [speakingIdx, setSpeakingIdx] = useState<number | null>(null);
   const recognitionRef = useRef<any>(null);
+  const silenceTimerRef = useRef<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -166,13 +167,22 @@ export function App() {
     rec.continuous = true;
     rec.interimResults = false;
     rec.maxAlternatives = 1;
+    const resetSilenceTimer = () => {
+      if (silenceTimerRef.current) window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = window.setTimeout(() => {
+        rec.stop();
+      }, 5000);
+    };
     rec.onresult = (event: any) => {
-      const transcript = event.results?.[0]?.[0]?.transcript || "";
+      resetSilenceTimer();
+      const idx = event.resultIndex ?? event.results.length - 1;
+      const transcript = event.results?.[idx]?.[0]?.transcript || "";
       if (transcript) {
         setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
       }
     };
     rec.onerror = (event: any) => {
+      if (silenceTimerRef.current) window.clearTimeout(silenceTimerRef.current);
       setListening(false);
       setError(
         event.error === "not-allowed"
@@ -181,12 +191,14 @@ export function App() {
       );
     };
     rec.onend = () => {
+      if (silenceTimerRef.current) window.clearTimeout(silenceTimerRef.current);
       setListening(false);
       inputRef.current?.focus();
     };
     recognitionRef.current = rec;
     setError(null);
     setListening(true);
+    resetSilenceTimer();
     rec.start();
   }
 
