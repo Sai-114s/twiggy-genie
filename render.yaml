@@ -38,7 +38,7 @@ services:
   - type: web
     name: twiggy-genie-frontend
     runtime: static
-    buildCommand: cd frontend && npm install && npm run build
+    buildCommand: cd frontend && rm -rf node_modules && npm install && npm run build
     staticPublishPath: frontend/dist
     routes:
       - type: rewrite
