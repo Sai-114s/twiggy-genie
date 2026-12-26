@@ -7,13 +7,9 @@ import urllib.request
 from typing import Any, Optional
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
-from mcp.server.transport_security import TransportSecuritySettings
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 REQUEST_TIMEOUT = float(os.getenv("MCP_BACKEND_TIMEOUT", "15.0"))
-mcp = MCPServer(
-    "Twiggy Genie",
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-)
+mcp = MCPServer("Twiggy Genie")
 def _extract_bearer_token(ctx: Context) -> str:
     """Extract Bearer token from the incoming Streamable HTTP request."""
     try:

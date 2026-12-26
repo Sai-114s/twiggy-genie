@@ -27,6 +27,7 @@ from .schemas import (
 )
 from .security import hash_password, verify_password, create_access_token, verify_access_token
 from .order_simulator import advance_order_status, cancel_order
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp_server.server import mcp as mcp_server
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 class UpdateQuantity(BaseModel):
@@ -1251,4 +1252,9 @@ def cancel_group_order(
     return {"group_order_id": group.id, "status": group.status}
 
 
-app.mount("/", mcp_server.streamable_http_app())
+app.mount(
+    "/",
+    mcp_server.streamable_http_app(
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    ),
+)
