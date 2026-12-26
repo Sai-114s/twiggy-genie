@@ -1,6 +1,7 @@
 # Twiggy Genie
 
 AI-powered food-ordering commerce backend, authenticated remote MCP server, and multi-turn Genie ordering agent built for the **India AI Open / Accio Job Build It (AI Engineer Track)** competition.
+LIVE DEMO : https://twiggy-genie-frontend-dz2o.onrender.com/
 
 ## Problem Statement
 Users should be able to discover restaurants, inspect menus, manage a cart, preview orders, and place/track/cancel orders using natural language from any MCP-compatible AI assistant or from Twiggy's own web chat—without violating dietary preferences, allergen restrictions, closed-restaurant rules, budget/high-value confirmation rules, or user data isolation.
