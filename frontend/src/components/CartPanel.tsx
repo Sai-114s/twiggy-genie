@@ -67,6 +67,7 @@ export function CartPanel({ token, cart, onRefreshCart, onOpenProfile, ordersRef
   useEffect(() => {
     setPreview(null);
     setConfirmHighValue(false);
+    setError(null);
   }, [cartSignature]);
 
   async function handlePreview() {

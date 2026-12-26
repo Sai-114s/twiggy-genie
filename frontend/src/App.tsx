@@ -163,6 +163,7 @@ export function App() {
     }
     const rec = new SpeechRec();
     rec.lang = speechLang;
+    rec.continuous = true;
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     rec.onresult = (event: any) => {
