@@ -1,20 +1,30 @@
+import asyncio
 from contextlib import asynccontextmanager
+import json
 import math
 import os
 import secrets
 from datetime import datetime, timedelta
 from typing import Optional
 from fastapi import HTTPException, status
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 import uuid
 from fastapi import Depends
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from .database import get_db
-from .models import Restaurant, Dish, User, Cart, CartItem as CartItemModel, Order, OrderItem
-from .schemas import UserCreate, UserLogin, CartItemCreate, UserProfileUpdate, OrderPlaceRequest, EvalTokenRequest
+from .models import (
+    Restaurant, Dish, User, Cart, CartItem as CartItemModel,
+    Order, OrderItem, GroupOrder, GroupOrderParticipant, GroupOrderItem
+)
+from .schemas import (
+    UserCreate, UserLogin, CartItemCreate, UserProfileUpdate,
+    OrderPlaceRequest, EvalTokenRequest,
+    GroupOrderCreate, GroupOrderItemAdd, GroupOrderFinalizeRequest
+)
 from .security import hash_password, verify_password, create_access_token, verify_access_token
 from .order_simulator import advance_order_status, cancel_order
 from mcp_server.server import mcp as mcp_server
@@ -751,6 +761,40 @@ def cancel_order_endpoint(
         "status": order.status,
         "updated_at": order.updated_at.isoformat() if order.updated_at else None,
     }
+
+
+@app.get("/orders/{order_id}/stream")
+async def stream_order_status(
+    order_id: str,
+    token: str = Query(...),
+    db: Session = Depends(get_db),
+):
+    user_id = verify_access_token(token)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    order = db.query(Order).filter(
+        Order.id == order_id,
+        Order.user_id == user_id,
+        Order.status != "PENDING_CONFIRMATION",
+    ).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    async def event_gen():
+        last_status = None
+        for _ in range(120):
+            db.expire_all()
+            current = db.query(Order).filter(Order.id == order_id).first()
+            if not current:
+                break
+            if current.status != last_status:
+                last_status = current.status
+                yield f"data: {json.dumps({'order_id': current.id, 'status': current.status})}\n\n"
+            if current.status in ("DELIVERED", "CANCELLED"):
+                break
+            await asyncio.sleep(1.5)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 @app.get("/restaurants/city/{city}")
 def get_restaurants_by_city(city:str,db:Session=Depends(get_db)):
     restaurant=db.query(Restaurant).filter(
@@ -906,5 +950,305 @@ def get_or_create_cart(user_id: str, db: Session):
         db.refresh(user_cart)
 
     return user_cart
+
+def _require_group_participant(db: Session, group_id: str, user_id: str) -> GroupOrder:
+    group = db.query(GroupOrder).filter(GroupOrder.id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group order not found")
+    part = db.query(GroupOrderParticipant).filter(
+        GroupOrderParticipant.group_order_id == group_id,
+        GroupOrderParticipant.user_id == user_id,
+    ).first()
+    if not part:
+        raise HTTPException(status_code=403, detail="You are not a participant in this group order")
+    return group
+
+
+@app.post("/group-orders", status_code=201)
+def create_group_order(
+    payload: GroupOrderCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    restaurant = db.query(Restaurant).filter(Restaurant.id == payload.restaurant_id).first()
+    if not restaurant or not restaurant.is_open:
+        raise HTTPException(status_code=400, detail="Restaurant is closed or not found")
+
+    group_id = str(uuid.uuid4())
+    share_token = secrets.token_urlsafe(12)
+    group = GroupOrder(
+        id=group_id,
+        creator_id=current_user.id,
+        restaurant_id=restaurant.id,
+        share_token=share_token,
+        status="OPEN",
+    )
+    db.add(group)
+    db.add(GroupOrderParticipant(
+        id=str(uuid.uuid4()),
+        group_order_id=group_id,
+        user_id=current_user.id,
+    ))
+    db.commit()
+    return {
+        "group_order_id": group.id,
+        "restaurant_id": restaurant.id,
+        "restaurant_name": restaurant.name,
+        "share_token": share_token,
+        "invite_path": f"/?group={share_token}",
+        "status": group.status,
+    }
+
+
+@app.post("/group-orders/join/{share_token}")
+def join_group_order(
+    share_token: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    group = db.query(GroupOrder).filter(GroupOrder.share_token == share_token).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Invalid group order link")
+    if group.status != "OPEN":
+        raise HTTPException(status_code=400, detail=f"Group order is already {group.status}")
+
+    existing = db.query(GroupOrderParticipant).filter(
+        GroupOrderParticipant.group_order_id == group.id,
+        GroupOrderParticipant.user_id == current_user.id,
+    ).first()
+    if not existing:
+        db.add(GroupOrderParticipant(
+            id=str(uuid.uuid4()),
+            group_order_id=group.id,
+            user_id=current_user.id,
+        ))
+        db.commit()
+    return {"group_order_id": group.id, "status": group.status, "joined": True}
+
+
+@app.get("/group-orders/{group_order_id}")
+def get_group_order(
+    group_order_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    group = _require_group_participant(db, group_order_id, current_user.id)
+    restaurant = db.query(Restaurant).filter(Restaurant.id == group.restaurant_id).first()
+    participants = db.query(GroupOrderParticipant).filter(
+        GroupOrderParticipant.group_order_id == group.id
+    ).all()
+    items = db.query(GroupOrderItem).filter(
+        GroupOrderItem.group_order_id == group.id
+    ).all()
+
+    user_map = {
+        u.id: (u.full_name or u.email)
+        for u in db.query(User).filter(User.id.in_([p.user_id for p in participants])).all()
+    }
+    dish_map = {
+        d.id: d
+        for d in db.query(Dish).filter(Dish.id.in_([i.dish_id for i in items])).all()
+    } if items else {}
+
+    subtotals: dict[str, int] = {p.user_id: 0 for p in participants}
+    item_list = []
+    total_amount = 0
+    for it in items:
+        d = dish_map.get(it.dish_id)
+        if not d:
+            continue
+        sub = d.price * it.quantity
+        total_amount += sub
+        subtotals[it.user_id] = subtotals.get(it.user_id, 0) + sub
+        item_list.append({
+            "dish_id": d.id,
+            "dish_name": d.name,
+            "unit_price": d.price,
+            "quantity": it.quantity,
+            "subtotal": sub,
+            "user_id": it.user_id,
+            "added_by": user_map.get(it.user_id, "Participant"),
+            "is_mine": it.user_id == current_user.id,
+        })
+
+    return {
+        "group_order_id": group.id,
+        "restaurant_id": group.restaurant_id,
+        "restaurant_name": restaurant.name if restaurant else group.restaurant_id,
+        "share_token": group.share_token,
+        "status": group.status,
+        "final_order_id": group.final_order_id,
+        "is_creator": group.creator_id == current_user.id,
+        "participants": [
+            {
+                "user_id": p.user_id,
+                "name": user_map.get(p.user_id, "Participant"),
+                "subtotal": subtotals.get(p.user_id, 0),
+            }
+            for p in participants
+        ],
+        "items": item_list,
+        "total_amount": total_amount,
+        "requires_extra_confirmation": total_amount > 2000,
+    }
+
+
+@app.post("/group-orders/{group_order_id}/items")
+def add_group_order_item(
+    group_order_id: str,
+    payload: GroupOrderItemAdd,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    group = _require_group_participant(db, group_order_id, current_user.id)
+    if group.status != "OPEN":
+        raise HTTPException(status_code=400, detail=f"Cannot modify group order in status {group.status}")
+
+    dish = db.query(Dish).filter(Dish.id == payload.dish_id).first()
+    if not dish:
+        raise HTTPException(status_code=404, detail="Dish not found")
+    if dish.restaurant_id != group.restaurant_id:
+        raise HTTPException(status_code=400, detail="Dish must belong to the group order's restaurant")
+
+    restaurant = db.query(Restaurant).filter(Restaurant.id == group.restaurant_id).first()
+    validate_dish_for_user(dish, restaurant, current_user)
+
+    existing = db.query(GroupOrderItem).filter(
+        GroupOrderItem.group_order_id == group.id,
+        GroupOrderItem.user_id == current_user.id,
+        GroupOrderItem.dish_id == dish.id,
+    ).first()
+    if existing:
+        existing.quantity = payload.quantity
+    else:
+        db.add(GroupOrderItem(
+            id=str(uuid.uuid4()),
+            group_order_id=group.id,
+            user_id=current_user.id,
+            dish_id=dish.id,
+            quantity=payload.quantity,
+        ))
+    db.commit()
+    return {"message": "Group cart updated"}
+
+
+@app.delete("/group-orders/{group_order_id}/items/{dish_id}")
+def remove_group_order_item(
+    group_order_id: str,
+    dish_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    group = _require_group_participant(db, group_order_id, current_user.id)
+    if group.status != "OPEN":
+        raise HTTPException(status_code=400, detail=f"Cannot modify group order in status {group.status}")
+
+    item = db.query(GroupOrderItem).filter(
+        GroupOrderItem.group_order_id == group.id,
+        GroupOrderItem.user_id == current_user.id,
+        GroupOrderItem.dish_id == dish_id,
+    ).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found in your group items")
+
+    db.delete(item)
+    db.commit()
+    return {"message": "Item removed from group order"}
+
+
+@app.post("/group-orders/{group_order_id}/finalize")
+def finalize_group_order(
+    group_order_id: str,
+    payload: GroupOrderFinalizeRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    group = db.query(GroupOrder).filter(GroupOrder.id == group_order_id).with_for_update().first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group order not found")
+    if group.creator_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Only the group creator can finalize the order")
+    if group.status != "OPEN":
+        raise HTTPException(status_code=400, detail=f"Group order is already {group.status}")
+    if not current_user.delivery_address:
+        raise HTTPException(status_code=400, detail="Delivery address is required in your profile")
+
+    restaurant = db.query(Restaurant).filter(Restaurant.id == group.restaurant_id).first()
+    if not restaurant or not restaurant.is_open:
+        raise HTTPException(status_code=400, detail="Restaurant is currently closed")
+
+    items = db.query(GroupOrderItem).filter(GroupOrderItem.group_order_id == group.id).all()
+    if not items:
+        raise HTTPException(status_code=400, detail="Group cart is empty")
+
+    total_amount = 0
+    order_id = str(uuid.uuid4())
+    order_items_to_add = []
+    for it in items:
+        dish = db.query(Dish).filter(Dish.id == it.dish_id).first()
+        participant = db.query(User).filter(User.id == it.user_id).first()
+        if not dish or not participant:
+            raise HTTPException(status_code=400, detail="Invalid dish or participant in group order")
+        validate_dish_for_user(dish, restaurant, participant)
+        sub = dish.price * it.quantity
+        total_amount += sub
+        order_items_to_add.append(OrderItem(
+            id=str(uuid.uuid4()),
+            order_id=order_id,
+            dish_id=dish.id,
+            dish_name=dish.name,
+            quantity=it.quantity,
+            unit_price=dish.price,
+            subtotal=sub,
+        ))
+
+    if total_amount > 2000 and not payload.confirm_high_value:
+        raise HTTPException(
+            status_code=400,
+            detail="Order total exceeds ₹2,000. Set confirm_high_value=true to confirm."
+        )
+
+    order = Order(
+        id=order_id,
+        user_id=current_user.id,
+        restaurant_id=restaurant.id,
+        total_amount=total_amount,
+        delivery_address=current_user.delivery_address,
+        status="PLACED",
+        confirmation_id=secrets.token_urlsafe(12),
+    )
+    db.add(order)
+    for oi in order_items_to_add:
+        db.add(oi)
+    group.status = "PLACED"
+    group.final_order_id = order_id
+    db.commit()
+
+    return {
+        "order_id": order.id,
+        "group_order_id": group.id,
+        "status": order.status,
+        "total_amount": order.total_amount,
+    }
+
+
+@app.post("/group-orders/{group_order_id}/cancel")
+def cancel_group_order(
+    group_order_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    group = db.query(GroupOrder).filter(GroupOrder.id == group_order_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group order not found")
+    if group.creator_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Only the group creator can cancel the group order")
+    if group.status != "OPEN":
+        raise HTTPException(status_code=400, detail=f"Group order is already {group.status}")
+
+    group.status = "CANCELLED"
+    db.commit()
+    return {"group_order_id": group.id, "status": group.status}
+
 
 app.mount("/", mcp_server.streamable_http_app())

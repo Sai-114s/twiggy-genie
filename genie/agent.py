@@ -5,10 +5,12 @@ import hashlib
 import os
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -26,6 +28,7 @@ ALL_MCP_TOOLS = {
     "search_restaurants",
     "get_menu",
     "add_to_cart",
+    "remove_from_cart",
     "view_cart",
     "preview_order",
     "place_order",
@@ -34,7 +37,7 @@ ALL_MCP_TOOLS = {
 }
 
 _CONFIRM_PATTERN = re.compile(
-    r"\b(yes|yeah|yep|confirm|confirmed|place\s+order|place\s+it|proceed|go\s+ahead|ok|okay|sure|do\s+it)\b",
+    r"\b(yes|yeah|yep|confirm|confirmed|place\s+order|place\s+it|proceed|go\s+ahead|ok|okay|sure|do\s+it|haan|ha|theek\s+hai|pakka|kar\s+do|kardo|bhej\s+do)\b",
     re.IGNORECASE,
 )
 
@@ -138,6 +141,109 @@ def _mcp_tools_to_gemini_declarations(
     return declarations
 
 
+CITY_COORDS: dict[str, tuple[float, float]] = {
+    "bengaluru": (12.9716, 77.5946),
+    "mumbai": (19.0760, 72.8777),
+    "delhi": (28.6139, 77.2090),
+    "hyderabad": (17.3850, 78.4867),
+    "chennai": (13.0827, 80.2707),
+    "pune": (18.5204, 73.8567),
+}
+
+
+def get_local_meal_period(now_ist: Optional[datetime] = None) -> tuple[str, str]:
+    ist = timezone(timedelta(hours=5, minutes=30))
+    dt = now_ist or datetime.now(ist)
+    hour = dt.hour + dt.minute / 60.0
+    if 6.0 <= hour < 11.0:
+        period = "breakfast"
+    elif 11.0 <= hour < 15.5:
+        period = "lunch"
+    elif 15.5 <= hour < 19.0:
+        period = "evening snacks"
+    elif 19.0 <= hour < 23.5:
+        period = "dinner"
+    else:
+        period = "late-night"
+    return dt.strftime("%H:%M IST"), period
+
+
+def _describe_weather_code(code: Optional[int]) -> str:
+    if code is None:
+        return "unknown"
+    if code in (0, 1):
+        return "clear"
+    if code in (2, 3, 45, 48):
+        return "cloudy"
+    if 51 <= code <= 67 or 80 <= code <= 82:
+        return "rainy"
+    if code >= 95:
+        return "stormy"
+    return "mild"
+
+
+async def get_city_weather(city: Optional[str]) -> Optional[dict[str, Any]]:
+    if not city:
+        return None
+    coords = CITY_COORDS.get(city.strip().lower())
+    if not coords:
+        return None
+    lat, lng = coords
+    url = (
+        f"https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lng}&current=temperature_2m,weather_code"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http_client:
+            resp = await http_client.get(url)
+            if resp.status_code == 200:
+                cur = resp.json().get("current", {})
+                temp = cur.get("temperature_2m")
+                cond = _describe_weather_code(cur.get("weather_code"))
+                return {"city": city, "temp_c": temp, "condition": cond}
+    except Exception:
+        pass
+    return None
+
+
+async def _fetch_profile_context(token: str) -> tuple[str, Optional[str]]:
+    backend_url = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http_client:
+            resp = await http_client.get(
+                f"{backend_url}/profile",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if resp.status_code == 200:
+                p = resp.json()
+                city = p.get("city")
+                ctx = (
+                    f"\nUser profile context: city={city}, "
+                    f"diet={p.get('dietary_preference')}, "
+                    f"allergens={p.get('allergens', [])}, "
+                    f"budget={p.get('default_budget')}."
+                )
+                try:
+                    ord_resp = await http_client.get(
+                        f"{backend_url}/orders",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    if ord_resp.status_code == 200:
+                        recent = ord_resp.json()[:5]
+                        if recent:
+                            summary = ", ".join(
+                                f"{o.get('restaurant_id')} (₹{o.get('total_amount')}, {o.get('status')})"
+                                for o in recent
+                            )
+                            ctx += f"\nRecent orders (up to 5): {summary}."
+                except Exception:
+                    pass
+                return ctx, city
+    except Exception:
+        pass
+    return "", None
+
+
 async def run_agent_turn(
     user_message: str,
     token: str,
@@ -153,10 +259,22 @@ async def run_agent_turn(
     if not declarations:
         raise RuntimeError("No MCP tools available from MCP server.")
 
+    profile_ctx, profile_city = await _fetch_profile_context(token)
+    msg_lower = user_message.lower()
+    target_city = next((c.title() for c in CITY_COORDS if c in msg_lower), profile_city)
+    time_str, meal_period = get_local_meal_period()
+    weather = await get_city_weather(target_city)
+    weather_str = (
+        f"{weather['city']} {weather['temp_c']}°C ({weather['condition']})"
+        if weather
+        else "unavailable (do not invent weather)"
+    )
+    env_ctx = f"\nTime & Weather context: local_time={time_str}, meal_period={meal_period}, weather={weather_str}."
+
     client = get_gemini_client()
     model = get_gemini_model()
     config = types.GenerateContentConfig(
-        system_instruction=GENIE_SYSTEM_PROMPT,
+        system_instruction=GENIE_SYSTEM_PROMPT + profile_ctx + env_ctx,
         tools=[types.Tool(function_declarations=declarations)],
         temperature=0.2,
     )
@@ -227,7 +345,10 @@ async def run_agent_turn(
         if response.candidates and response.candidates[0].content:
             contents.append(response.candidates[0].content)
 
-        session["contents"] = contents[-20:]
+        trimmed = contents[-20:]
+        while trimmed and trimmed[0].parts and getattr(trimmed[0].parts[0], "function_response", None) is not None:
+            trimmed = trimmed[1:]
+        session["contents"] = trimmed
         reply_text = (response.text or "").strip()
     except GeminiRateLimitError:
         raise

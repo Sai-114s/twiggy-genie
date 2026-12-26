@@ -137,6 +137,17 @@ async def view_cart(ctx: Context) -> dict[str, Any]:
     token = _extract_bearer_token(ctx)
     return await _backend_request("GET", "/cart", token=token)
 
+
+@mcp.tool()
+async def remove_from_cart(ctx: Context, dish_id: str) -> dict[str, Any]:
+    """Remove a dish from the authenticated user's cart by dish_id."""
+    token = _extract_bearer_token(ctx)
+    return await _backend_request(
+        "DELETE",
+        f"/cart/{urllib.parse.quote(dish_id)}",
+        token=token,
+    )
+
 @mcp.tool()
 async def preview_order(ctx: Context) -> dict[str, Any]:
     """Generate an order preview with confirmation ID, ETA, total, and any warnings."""

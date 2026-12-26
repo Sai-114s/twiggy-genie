@@ -93,3 +93,31 @@ class OrderItem(Base):
     subtotal = Column(Integer, nullable=False)
 
     order = relationship("Order", back_populates="items")
+
+
+class GroupOrder(Base):
+    __tablename__ = "group_orders"
+    id = Column(String, primary_key=True)
+    creator_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    restaurant_id = Column(String, ForeignKey("restaurants.id"), nullable=False)
+    share_token = Column(String, unique=True, index=True, nullable=False)
+    status = Column(String, nullable=False, default="OPEN")
+    final_order_id = Column(String, ForeignKey("orders.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class GroupOrderParticipant(Base):
+    __tablename__ = "group_order_participants"
+    id = Column(String, primary_key=True)
+    group_order_id = Column(String, ForeignKey("group_orders.id"), nullable=False, index=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    joined_at = Column(DateTime, default=datetime.utcnow)
+
+
+class GroupOrderItem(Base):
+    __tablename__ = "group_order_items"
+    id = Column(String, primary_key=True)
+    group_order_id = Column(String, ForeignKey("group_orders.id"), nullable=False, index=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    dish_id = Column(String, ForeignKey("dishes.id"), nullable=False)
+    quantity = Column(Integer, nullable=False)

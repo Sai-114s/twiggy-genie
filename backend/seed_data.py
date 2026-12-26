@@ -10,7 +10,7 @@ with open(DATA_DIR / "restaurants.json", encoding="utf-8") as file:
 
 with SessionLocal() as db:
     for restaurant in restaurants:
-        db.add(Restaurant(**restaurant))
+        db.merge(Restaurant(**restaurant))
 
     db.commit()
     print("Restaurants in database:", db.query(Restaurant).count())

@@ -10,7 +10,7 @@ with open(DATA_DIR / "dishes.json", encoding="utf-8") as file:
 
 with SessionLocal() as db:
     for dish in dishes:
-        db.add(Dish(**dish))
+        db.merge(Dish(**dish))
 
     db.commit()
     print("Dishes in database:", db.query(Dish).count())

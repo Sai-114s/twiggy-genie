@@ -7,9 +7,9 @@ Users should be able to discover restaurants, inspect menus, manage a cart, prev
 
 ## Solution Overview & Key Features
 - **Commerce Backend (`backend/`):** FastAPI + SQLAlchemy + PostgreSQL with 120 seeded restaurants (`R001`–`R120`), 3,000 dishes (`D0001`–`D3000`), JWT authentication, user profiles, Haversine/fallback delivery ETA, cart CRUD, order preview/placement with row-level locking, and an order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`).
-- **Remote MCP Server (`mcp_server/`):** Official Python MCP SDK (`mcp 2.4.1`) exposing 8 authenticated tools over Streamable HTTP at `/mcp`.
-- **Genie AI Agent & Chat API (`genie/`):** Independent FastAPI service (`POST /chat`) powered by `google-genai` (`gemini-3.5-flash-lite`) with per-user session history, bounded rate-limit retries, and Python-enforced order confirmation guardrails.
-- **Web Frontend (`frontend/`):** React + TypeScript + Vite chat interface with login/registration, conversation sidebar, tool-call trace pills, and live cart/order preview panel.
+- **Remote MCP Server (`mcp_server/`):** Official Python MCP SDK (`mcp 2.4.1`) exposing 9 authenticated tools over Streamable HTTP at `/mcp` (all 8 core competition tools + `remove_from_cart`).
+- **Genie AI Agent & Chat API (`genie/`):** Independent FastAPI service (`POST /chat`) powered by `google-genai` (`gemini-3.5-flash-lite`) with per-user session history, past-order memory (last 5 orders), Hinglish support, Open-Meteo weather & IST meal-period context, bounded rate-limit retries, and Python-enforced order confirmation guardrails.
+- **Web Frontend (`frontend/`):** React + TypeScript + Vite chat interface with login/registration, `localStorage`-persisted conversation sidebar, tool-call trace pills, Web Speech API voice input/output, Profile & Diet modal, Group Ordering modal, and live cart/order tracking panel.
 
 ## Technology Stack
 - **Backend & MCP:** Python 3.11, FastAPI, Uvicorn, SQLAlchemy, PostgreSQL, `mcp` (2.4.1), `python-jose`, `passlib`
@@ -34,11 +34,12 @@ All 8 tools require an `Authorization: Bearer <token>` header (forwarded to the 
 1. `search_restaurants` — Discover open restaurants with optional filters (`city`, `cuisine`, `veg_type`, `min_price`, `max_price`, `min_rating`, `max_prep_time`, `max_delivery_time`, `user_lat`, `user_lng`).
 2. `get_menu` — Retrieve restaurant details and menu dishes by `restaurant_id`.
 3. `add_to_cart` — Add a dish (`dish_id`, `quantity` 1–50) to the user's cart; enforces dietary, allergen, closed-restaurant, and single-restaurant rules.
-4. `view_cart` — Retrieve the authenticated user's cart items and total price.
-5. `preview_order` — Generate an order preview with `confirmation_id`, expiry, ETA, total, and warnings.
-6. `place_order` — Place an order using `confirmation_id` (and `confirm_high_value=True` when total > ₹2,000).
-7. `track_order` — Track an order belonging to the authenticated user.
-8. `cancel_order` — Cancel an eligible order (before `OUT_FOR_DELIVERY`).
+4. `remove_from_cart` — Remove a dish (`dish_id`) from the authenticated user's cart.
+5. `view_cart` — Retrieve the authenticated user's cart items and total price.
+6. `preview_order` — Generate an order preview with `confirmation_id`, expiry, ETA, total, and warnings.
+7. `place_order` — Place an order using `confirmation_id` (and `confirm_high_value=True` when total > ₹2,000).
+8. `track_order` — Track an order belonging to the authenticated user.
+9. `cancel_order` — Cancel an eligible order (before `OUT_FOR_DELIVERY`).
 
 ### Getting an Evaluation Token
 ```powershell

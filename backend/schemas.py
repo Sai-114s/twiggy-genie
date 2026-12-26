@@ -32,3 +32,16 @@ class EvalTokenRequest(BaseModel):
     allergens: Optional[list[str]] = None
     city: Optional[str] = None
     budget: Optional[int] = Field(default=None, gt=0)
+
+
+class GroupOrderCreate(BaseModel):
+    restaurant_id: str
+
+
+class GroupOrderItemAdd(BaseModel):
+    dish_id: str
+    quantity: int = Field(gt=0, le=50)
+
+
+class GroupOrderFinalizeRequest(BaseModel):
+    confirm_high_value: bool = False
